@@ -316,11 +316,15 @@ class PrinterSession(
 
   /**
    * Deletes the files of a job the printer confirmed. The job is done, so a failure to delete does
-   * not fail it: the files stay on the list for the next open. A cancel is still reported.
+   * not fail it: the files stay on the list for the next open. After the `KILL`s are written it
+   * waits the close grace time, so the printer processes them before the caller closes the link.
+   * A cancel is still reported.
    */
   private fun killConfirmedFiles(target: PrinterConnection, limits: JobLimits) {
     try {
+      val hadFiles = dramFiles.pending().isNotEmpty()
       killLeftovers(target, limits.writeTimeoutMs)
+      if (hadFiles) waitUnlessCancelled(closeGraceMs)
     } catch (e: PrinterException) {
       if (e.code == PrinterErrorCode.CANCELLED) throw e
       onWarning("Could not delete the downloaded files: ${e.message}")

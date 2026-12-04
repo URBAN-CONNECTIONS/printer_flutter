@@ -82,7 +82,11 @@ fun PrinterConnection.acknowledgeDownload(file: String, timeoutMs: Long) {
   awaitMarker(name, timeoutMs)
 }
 
-/** Deletes [file] from the printer's memory. It is not checked against a cancel: it is cleanup. */
+/**
+ * Deletes [file] from the printer's memory. The `KILL` is written like any other write: after a
+ * cancel or a close it throws and the file stays on the pending list until the next open or atomic
+ * call.
+ */
 fun PrinterConnection.killDownload(file: String, timeoutMs: Long) {
   write(DramFiles.killCommand(file), timeoutMs)
 }

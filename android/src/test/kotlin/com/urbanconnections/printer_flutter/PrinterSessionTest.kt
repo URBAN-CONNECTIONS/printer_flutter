@@ -1405,7 +1405,6 @@ class PrinterSessionTest {
     assertTrue(transports.single().closed)
   }
 
-  /** In-memory transport whose blocking calls end only when it is closed, like a socket. */
   @Test
   fun open_deletesTheFilesAFailedJobLeftAndForgetsThem() {
     val session = session()
@@ -1536,6 +1535,42 @@ class PrinterSessionTest {
     assertTrue(transports.single().closed)
   }
 
+  @Test
+  fun runAtomic_waitsTheGraceTimeAfterTheKillBeforeTheConnectionCloses() {
+    val slept = mutableListOf<Long>()
+    val session = session(sleeper = { slept.add(it) }, closeGraceMs = PrinterSession.CLOSE_GRACE_MS) {
+      it.autoReply = true
+    }
+
+    session.atomicJob { conn ->
+      session.dramFiles.add("JBBBB_0.PCX")
+      conn.write("JOB".toByteArray(), 1_000)
+    }
+
+    assertTrue(String(transports.single().written.toByteArray(), Charsets.US_ASCII).contains("KILL \"JBBBB_0.PCX\"\r\n"))
+    assertEquals(PrinterSession.CLOSE_GRACE_MS, slept.sum())
+    assertTrue(transports.single().closed)
+  }
+
+  @Test
+  fun runAtomic_aCancelDuringTheGraceTimeAfterTheKillIsReported() {
+    lateinit var session: PrinterSession
+    session = session(sleeper = { session.cancel() }, closeGraceMs = PrinterSession.CLOSE_GRACE_MS) {
+      it.autoReply = true
+    }
+
+    val error = assertFailsWith<PrinterException> {
+      session.atomicJob { conn ->
+        session.dramFiles.add("JBBBB_0.PCX")
+        conn.write("JOB".toByteArray(), 1_000)
+      }
+    }
+
+    assertEquals(PrinterErrorCode.CANCELLED, error.code)
+    assertTrue(session.dramFiles.pending().isEmpty())
+  }
+
+  /** In-memory transport whose blocking calls end only when it is closed, like a socket. */
   private class FakeTransport : PrinterTransport {
     @Volatile var closed = false
     @Volatile var failConnect = false
