@@ -218,6 +218,9 @@ class PrinterFlutterPlugin: FlutterPlugin, MethodCallHandler, ActivityAware, Plu
               sendBlock = { bytes -> conn.writeBlock(bytes, limits.writeTimeoutMs) },
               sendString = { str -> conn.write(str.toByteArray(), limits.writeTimeoutMs) },
               checkCancelled = { conn.checkCancelled() },
+              acknowledge = { file -> conn.acknowledgeDownload(file, limits.writeTimeoutMs) },
+              kill = { file -> conn.killDownload(file, limits.writeTimeoutMs) },
+              dramFiles = session.dramFiles,
               phases = phases
             )
           }
@@ -230,7 +233,10 @@ class PrinterFlutterPlugin: FlutterPlugin, MethodCallHandler, ActivityAware, Plu
                 copies = copies,
                 sendBlock = { bytes -> conn.writeBlock(bytes, limits.writeTimeoutMs) },
                 sendString = { str -> conn.write(str.toByteArray(), limits.writeTimeoutMs) },
-                checkCancelled = { conn.checkCancelled() }
+                checkCancelled = { conn.checkCancelled() },
+                acknowledge = { file -> conn.acknowledgeDownload(file, limits.writeTimeoutMs) },
+                kill = { file -> conn.killDownload(file, limits.writeTimeoutMs) },
+                dramFiles = session.dramFiles
               )
             }
           }

@@ -17,6 +17,10 @@ object PdfPrintHelper {
      * `DOWNLOAD` file) that a cancel must not cut; [checkCancelled] throws when the job was
      * cancelled. Nothing is sent after a cancel, and rendering stops at the next page or after at
      * most [CancelCheck.DEFAULT_EVERY_ROWS] rows.
+     *
+     * With `dramBatch`, every file downloaded is named by [dramFiles] and acknowledged through
+     * [acknowledge] (which receives the file name) before the next one is sent; [kill] deletes a file
+     * from the printer when the job fails or is cancelled while it still takes writes.
      */
     fun printPdf(
         filePath: String,
@@ -25,6 +29,9 @@ object PdfPrintHelper {
         sendBlock: (ByteArray) -> Unit,
         sendString: (String) -> Unit,
         checkCancelled: () -> Unit,
+        acknowledge: (String) -> Unit,
+        kill: (String) -> Unit,
+        dramFiles: DramFiles,
         phases: PhaseTimer? = null
     ) {
         val file = File(filePath)
@@ -64,7 +71,10 @@ object PdfPrintHelper {
             if (strategy == "unifiedRoll") {
                 printUnifiedRoll(pdfRenderer, alignedWidth, widthBytes, enableDithering, trimWhitespace, sender, cancel, paperWidthMm, copies, phases)
             } else if (strategy == "dramBatch") {
-                printDramBatch(pdfRenderer, alignedWidth, widthBytes, enableDithering, trimWhitespace, sender, cancel, paperWidthMm, copies, phases)
+                printDramBatch(
+                    pdfRenderer, alignedWidth, widthBytes, enableDithering, trimWhitespace, sender, cancel, paperWidthMm, copies, phases,
+                    DramBatchFlow(dramFiles, sender, acknowledge, kill)
+                )
             } else {
                 printPageByPage(pdfRenderer, alignedWidth, widthBytes, enableDithering, trimWhitespace, sender, cancel, paperWidthMm, copies, phases)
             }
@@ -263,56 +273,48 @@ object PdfPrintHelper {
         cancel: CancelCheck,
         paperWidthMm: Double,
         copies: Int,
-        phases: PhaseTimer?
+        phases: PhaseTimer?,
+        flow: DramBatchFlow
     ) {
         val pageCount = pdfRenderer.pageCount
-        println("PdfPrintHelper: printDramBatch started. Pages to print: $pageCount, Copies: $copies")
         if (pageCount == 0) return
 
-        println("PdfPrintHelper: Sending initial KILL command...")
-        sender.command("KILL \"P*.PCX\"\r\n")
-        pauseUnlessCancelled(200, cancel)
+        var queued = false
+        try {
+            val cachedPages = mutableListOf<String>()
 
-        val cachedPages = mutableListOf<String>()
+            for (i in 0 until pageCount) {
+                val pageBitmap = renderPageBitmap(pdfRenderer, i, alignedWidth, trimWhitespace, cancel, phases)
+                try {
+                    val finalHeight = pageBitmap.height
+                    val pcxBytes = phases.measureRender { convertToPcxFile(pageBitmap, enableDithering, cancel) }
 
-        for (i in 0 until pageCount) {
-            println("PdfPrintHelper: Processing page $i...")
-            val pageBitmap = renderPageBitmap(pdfRenderer, i, alignedWidth, trimWhitespace, cancel, phases)
-            try {
-                val finalHeight = pageBitmap.height
+                    // One block, so a cancel never cuts the file; the printer must acknowledge it
+                    // before the next page is sent.
+                    val filename = flow.download(i, pcxBytes)
 
-                println("PdfPrintHelper: Converting page $i to 1-bit PCX...")
-                val pcxBytes = phases.measureRender { convertToPcxFile(pageBitmap, enableDithering, cancel) }
-                val filename = "P$i.PCX"
+                    val heightMm = (finalHeight / (203 / 25.4)).roundToInt()
+                    val sizeCmd = "SIZE $paperWidthMm mm, $heightMm mm\r\nGAP 0,0\r\nDIRECTION 0\r\nCLS\r\n"
 
-                println("PdfPrintHelper: Downloading $filename to DRAM (${pcxBytes.size} bytes)...")
-                // DOWNLOAD "FILENAME", size, data, then a line end that cleanly terminates the
-                // binary payload: one block, so a cancel never cuts the file.
-                sender.download(filename, pcxBytes)
-
-                // Give the printer filesystem a moment to save the file
-                // to avoid buffer overflow or file system crashes on weak thermal printers.
-                pauseUnlessCancelled(300, cancel)
-
-                val heightMm = (finalHeight / (203 / 25.4)).roundToInt()
-                val sizeCmd = "SIZE $paperWidthMm mm, $heightMm mm\r\nGAP 0,0\r\nDIRECTION 0\r\nCLS\r\n"
-
-                cachedPages.add(sizeCmd + "PUTPCX 0,0,\"$filename\"\r\nPRINT 1,1\r\n")
-            } finally {
-                pageBitmap.recycle()
+                    cachedPages.add(sizeCmd + "PUTPCX 0,0,\"$filename\"\r\nPRINT 1,1\r\n")
+                } finally {
+                    pageBitmap.recycle()
+                }
             }
-        }
 
-        println("PdfPrintHelper: Finished downloading all pages. Now executing batch scripts...")
-        // Print copies
-        for (c in 0 until copies) {
-            println("PdfPrintHelper: Executing copy ${c + 1}...")
-            for (cachedCmd in cachedPages) {
-                sender.command(cachedCmd)
+            // Print copies
+            for (c in 0 until copies) {
+                for (cachedCmd in cachedPages) {
+                    sender.command(cachedCmd)
+                }
             }
+            queued = true
+        } finally {
+            // The files of a job that did not reach the printer are deleted while the connection
+            // still takes writes. A job that was queued is deleted by the session once the printer
+            // confirms it: deleting now could remove a page before it was printed.
+            if (!queued) flow.discard()
         }
-
-        println("PdfPrintHelper: Batch execution queued. Deleting files is deferred to the next print job to prevent crashing.")
     }
 
 
@@ -525,17 +527,5 @@ object PdfPrintHelper {
             }
         }
         return height
-    }
-
-    /** Pauses [totalMs] in slices of at most 50 ms, checking for a cancel between them. */
-    private fun pauseUnlessCancelled(totalMs: Long, cancel: CancelCheck) {
-        var waited = 0L
-        while (waited < totalMs) {
-            cancel.now()
-            val slice = minOf(50L, totalMs - waited)
-            Thread.sleep(slice)
-            waited += slice
-        }
-        cancel.now()
     }
 }

@@ -253,6 +253,14 @@ try {
 - With `PdfPrintStrategy.dramBatch` a cancel waits for the file in progress (`DOWNLOAD`) to end before closing.
 - A cancel that arrives while the page is being rendered or converted stops it at the next page or every 128 rows.
 
+### `dramBatch` and the printer's memory
+
+`PdfPrintStrategy.dramBatch` downloads every page into the printer's memory (DRAM, never the flash) and then prints them, so several copies do not resend the pages. It stays an explicit choice of the app.
+
+- **It needs a printer that answers `OUT`.** After each page the plugin sends `OUT "<name>"` and waits for the printer to send the name back, for up to `writeTimeout`, before it sends the next page. A printer that does not answer fails the call with `PrinterErrorType.timeout` and the connection closes. This wait applies whatever the value of `confirmCompletion`; that option only affects the wait at the end of the job.
+- Each job names its files `J<id>_<n>.PCX`, with an `<id>` of 4 hex characters that is new for every job, so a page left by an earlier job is never printed by a later one.
+- The files are deleted with `KILL` once the job is confirmed complete (`confirmCompletion: true`). If the job fails or is cancelled, the plugin deletes them when the connection still takes writes; otherwise, or with `confirmCompletion: false`, it deletes them at the start of the next `openPort` or atomic call. The list of files to delete lives in memory, so it is lost if the app restarts: those files only occupy memory until the printer is turned off.
+
 ### A stuck printer
 
 A stuck printer is one left waiting for the rest of a cut image or file. On a Ribetec this shows as `Downloading...` on its screen, and it stops accepting Bluetooth connections: every `openPort` fails with `notConnected` until the printer is turned off and on. Restarting the phone, turning its Bluetooth off and on, or closing the app does not help.

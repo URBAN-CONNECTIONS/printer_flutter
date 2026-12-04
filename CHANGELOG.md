@@ -1,3 +1,9 @@
+## Unreleased
+
+* `PdfPrintStrategy.dramBatch` now names its files `J<id>_<n>.PCX`, unique to each job, instead of `P<n>.PCX`, so a page left by an earlier job is never printed by a later one.
+* `PdfPrintStrategy.dramBatch` now sends `OUT` after each downloaded page and waits for the printer's answer (up to `writeTimeout`, whatever the value of `confirmCompletion`) instead of a fixed pause. It needs a printer that answers `OUT`; one that does not fails with `PrinterErrorType.timeout`.
+* `PdfPrintStrategy.dramBatch` deletes its files with `KILL` once the job is confirmed complete, and when the job fails or is cancelled while the connection takes writes. Files that stay on the printer are deleted at the start of the next `openPort` or atomic call. The fixed `KILL "P*.PCX"` is gone.
+
 ## 0.1.0
 
 * Fixed: in the three-step API, with `closePort: false`, a `cancel()` that reaches the connection after the last check of a job is no longer reported as success; the call ends with `PrinterErrorType.cancelled` and the closed connection is dropped. A `cancel()` during the close grace wait of `closePort()` also ends it with `cancelled`. Calls still queued when the plugin detaches no longer start.

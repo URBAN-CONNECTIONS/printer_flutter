@@ -1406,11 +1406,150 @@ class PrinterSessionTest {
   }
 
   /** In-memory transport whose blocking calls end only when it is closed, like a socket. */
+  @Test
+  fun open_deletesTheFilesAFailedJobLeftAndForgetsThem() {
+    val session = session()
+    session.dramFiles.add("JAAAA_0.PCX")
+    session.dramFiles.add("JAAAA_1.PCX")
+
+    session.open("AA:BB", 1_000, resetAfterFailure = false)
+
+    assertEquals(
+      "KILL \"JAAAA_0.PCX\"\r\nKILL \"JAAAA_1.PCX\"\r\n",
+      String(transports.single().written.toByteArray(), Charsets.US_ASCII),
+    )
+    assertTrue(session.dramFiles.pending().isEmpty())
+  }
+
+  @Test
+  fun open_keepsTheFilesPendingAndClosesTheConnectionWhenTheKillCannotBeWritten() {
+    val session = session { it.failWrites = true }
+    session.dramFiles.add("JAAAA_0.PCX")
+
+    val error = assertFailsWith<PrinterException> { session.open("AA:BB", 1_000, resetAfterFailure = false) }
+
+    assertEquals(PrinterErrorCode.CONNECTION_LOST, error.code)
+    assertTrue(transports.single().closed)
+    assertEquals(listOf("JAAAA_0.PCX"), session.dramFiles.pending())
+  }
+
+  @Test
+  fun runAtomic_deletesTheLeftoversBeforeAnyByteOfTheJob() {
+    val session = session { it.autoReply = true }
+    session.dramFiles.add("JAAAA_0.PCX")
+
+    session.atomicJob()
+
+    val written = String(transports.single().written.toByteArray(), Charsets.US_ASCII)
+    assertTrue(written.startsWith("KILL \"JAAAA_0.PCX\"\r\nJOB"), written)
+    assertTrue(session.dramFiles.pending().isEmpty())
+  }
+
+  @Test
+  fun runAtomic_deletesTheFilesOfTheJobAfterTheConfirmationAndBeforeClosing() {
+    val session = session { it.autoReply = true }
+
+    session.atomicJob { conn ->
+      session.dramFiles.add("JBBBB_0.PCX")
+      conn.write("JOB".toByteArray(), 1_000)
+    }
+
+    val transport = transports.single()
+    val written = String(transport.written.toByteArray(), Charsets.US_ASCII)
+    assertTrue(written.endsWith("OUT \"ENDLINE\"\r\nKILL \"JBBBB_0.PCX\"\r\n"), written)
+    assertTrue(session.dramFiles.pending().isEmpty())
+    assertTrue(transport.closed)
+  }
+
+  @Test
+  fun runJob_withClosePortDeletesTheFilesAfterTheConfirmation() {
+    val session = session { it.autoReply = true }
+    session.open("AA:BB", 1_000, resetAfterFailure = false)
+
+    session.runJob(closePort = true, limits = limits) {
+      session.dramFiles.add("JBBBB_0.PCX")
+      it.write("JOB".toByteArray(), 1_000)
+    }
+
+    val written = String(transports.single().written.toByteArray(), Charsets.US_ASCII)
+    assertTrue(written.endsWith("OUT \"ENDLINE\"\r\nKILL \"JBBBB_0.PCX\"\r\n"), written)
+    assertTrue(session.dramFiles.pending().isEmpty())
+  }
+
+  @Test
+  fun runAtomic_withoutConfirmationKeepsTheFilesPendingUntilTheNextOpen() {
+    val session = session { it.autoReply = true }
+
+    session.runAtomic("AA:BB", 1_000, confirmCompletion = false, limits = limits, phases = PhaseTimer()) {
+      session.dramFiles.add("JBBBB_0.PCX")
+      it.write("JOB".toByteArray(), 1_000)
+    }
+
+    assertFalse(String(transports.single().written.toByteArray(), Charsets.US_ASCII).contains("KILL"))
+    assertEquals(listOf("JBBBB_0.PCX"), session.dramFiles.pending())
+
+    session.open("AA:BB", 1_000, resetAfterFailure = false)
+
+    assertEquals("KILL \"JBBBB_0.PCX\"\r\n", String(transports.last().written.toByteArray(), Charsets.US_ASCII))
+    assertTrue(session.dramFiles.pending().isEmpty())
+  }
+
+  @Test
+  fun runAtomic_withoutConfirmationStillWaitsForTheAcknowledgmentOfEveryDownload() {
+    val session = session { it.autoAckOut = true }
+
+    session.runAtomic("AA:BB", 1_000, confirmCompletion = false, limits = limits, phases = PhaseTimer()) {
+      it.acknowledgeDownload("JBBBB_0.PCX", 1_000)
+    }
+
+    assertTrue(String(transports.single().written.toByteArray(), Charsets.US_ASCII).startsWith("OUT \"JBBBB_0\"\r\n"))
+  }
+
+  @Test
+  fun runAtomic_withoutConfirmationFailsWithTimeoutWhenADownloadIsNotAcknowledged() {
+    val session = session()
+
+    val error = assertFailsWith<PrinterException> {
+      session.runAtomic("AA:BB", 1_000, confirmCompletion = false, limits = limits, phases = PhaseTimer()) {
+        it.acknowledgeDownload("JBBBB_0.PCX", 50)
+      }
+    }
+
+    assertEquals(PrinterErrorCode.TIMEOUT, error.code)
+    assertTrue(transports.single().closed)
+  }
+
+  @Test
+  fun runAtomic_aKillThatCannotBeWrittenAfterTheConfirmationDoesNotFailTheJob() {
+    val session = session {
+      it.autoReply = true
+      it.failWritesAfterCompletion = true
+    }
+
+    val result = session.atomicJob { conn ->
+      session.dramFiles.add("JBBBB_0.PCX")
+      conn.write("JOB".toByteArray(), 1_000)
+    }
+
+    assertEquals("Success", result)
+    assertEquals(listOf("JBBBB_0.PCX"), session.dramFiles.pending())
+    assertTrue(transports.single().closed)
+  }
+
   private class FakeTransport : PrinterTransport {
     @Volatile var closed = false
     @Volatile var failConnect = false
     @Volatile var blockConnect = false
     @Volatile var blockWrites = false
+
+    /** Answers `OUT "<name>"` by sending the name back. */
+    @Volatile var autoAckOut = false
+
+    /** Every write fails with an IOException, as a link that dropped. */
+    @Volatile var failWrites = false
+
+    /** After it answers the completion request, every later write fails. */
+    @Volatile var failWritesAfterCompletion = false
 
     /** Runs after the first byte of the bytes written, once. Tests cancel from here. */
     @Volatile var onBlockWrite: (() -> Unit)? = null
@@ -1458,6 +1597,7 @@ class PrinterSessionTest {
     override val output: OutputStream = object : OutputStream() {
       override fun write(b: Int) {
         if (closed) throw IOException("socket closed")
+        if (failWrites) throw IOException("link lost")
         if (blockWrites) {
           closedLatch.await(10, TimeUnit.SECONDS)
           throw IOException("socket closed")
@@ -1471,8 +1611,13 @@ class PrinterSessionTest {
           onProbe()
           answerProbe()
         }
+        if (autoAckOut && b == '\n'.code) {
+          val tail = String(written.toByteArray(), Charsets.US_ASCII).takeLast(80)
+          Regex("OUT \"([^\"]+)\"\r\n$").find(tail)?.let { m -> m.groupValues[1].toByteArray().forEach { incoming.add(it) } }
+        }
         if (autoReply && String(written.toByteArray(), Charsets.US_ASCII).endsWith("OUT \"ENDLINE\"\r\n")) {
           "COMPLETED\r\nENDLINE\r\n".toByteArray().forEach { incoming.add(it) }
+          if (failWritesAfterCompletion) failWrites = true
         }
       }
     }

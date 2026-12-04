@@ -14,6 +14,8 @@ enum PdfPrintStrategy {
 
   /// Buffers all rendered PDF page bitmaps into printer DRAM before printing continuously.
   /// Eliminates stuttering between pages and prevents out-of-memory errors on small RAM printers.
+  /// Needs a printer that answers the TSPL `OUT` command: each page is acknowledged before the
+  /// next one is sent.
   dramBatch,
 }
 

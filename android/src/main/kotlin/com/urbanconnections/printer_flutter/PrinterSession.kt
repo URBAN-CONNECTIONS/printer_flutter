@@ -33,6 +33,11 @@ class PrinterSession(
   private val clock: () -> Long = { System.nanoTime() / NANOS_PER_MILLI },
   /** How long a probe waits, unless the printer may still be busy. Injectable for tests. */
   private val probeTimeoutMs: Long = PROBE_TIMEOUT_MS,
+  /**
+   * The `dramBatch` files the printer holds and no `KILL` was written for. Passed to the jobs that
+   * download files; the session deletes them after a confirmed job and at the next open.
+   */
+  val dramFiles: DramFiles = DramFiles(),
 ) {
   /**
    * Guards [busy] and [cancelRequested] so a cancel is decided against one call only: it never
@@ -88,6 +93,7 @@ class PrinterSession(
       // A cancel that arrived before the connection was published must still apply.
       if (cancelRequested) opened.cancel()
       opened.open(connectTimeoutMs)
+      killLeftovers(opened, DEFAULT_WRITE_TIMEOUT_MS)
       lastJobFailed = false
       "Success"
     } catch (e: Throwable) {
@@ -184,7 +190,10 @@ class PrinterSession(
     try {
       throwIfCancelRequested()
       val opened = phases.measure(PrintPhase.CONNECT) {
-        openForAtomic(macAddress, connectTimeoutMs).also { if (probe) probePrinter(it, printer, limits) }
+        openForAtomic(macAddress, connectTimeoutMs).also {
+          if (probe) probePrinter(it, printer, limits)
+          killLeftovers(it, limits.writeTimeoutMs)
+        }
       }
       phases.measureExcluding(PrintPhase.SEND, PrintPhase.RENDER) { send(opened) }
       if (!confirmCompletion) unconfirmedPrinters.add(printer)
@@ -294,6 +303,28 @@ class PrinterSession(
     target.write(COMPLETION_REQUEST, limits.writeTimeoutMs)
     target.awaitMarker(COMPLETION_MARKER, limits.completionTimeoutMs)
     unconfirmedPrinters.remove(printer)
+    killConfirmedFiles(target, limits)
+  }
+
+  /**
+   * Deletes the files that a job left on the printer, before any byte of the new job. A file leaves
+   * the list only after its `KILL` was written. A failure ends the call like any other.
+   */
+  private fun killLeftovers(target: PrinterConnection, writeTimeoutMs: Long) {
+    dramFiles.killPending { target.killDownload(it, writeTimeoutMs) }
+  }
+
+  /**
+   * Deletes the files of a job the printer confirmed. The job is done, so a failure to delete does
+   * not fail it: the files stay on the list for the next open. A cancel is still reported.
+   */
+  private fun killConfirmedFiles(target: PrinterConnection, limits: JobLimits) {
+    try {
+      killLeftovers(target, limits.writeTimeoutMs)
+    } catch (e: PrinterException) {
+      if (e.code == PrinterErrorCode.CANCELLED) throw e
+      onWarning("Could not delete the downloaded files: ${e.message}")
+    }
   }
 
   private fun isRightAfterACancelledCall(): Boolean {
